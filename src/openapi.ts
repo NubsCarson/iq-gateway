@@ -120,7 +120,7 @@ export const openapiSpec = {
                 required: ["txSignature"],
                 properties: {
                   txSignature: { type: "string" },
-                  row: { type: "object", additionalProperties: true, deprecated: true, description: "Ignored. The row is always decoded from chain by txSignature." },
+                  row: { type: "object", additionalProperties: true, description: "Optional row body for Merkle-verified fast path when outer tx metadata commits merkleRoot; ignored when no on-chain commitment exists." },
                   signer: { type: "string", description: "Fee payer pubkey, used for user-asset invalidation" },
                 },
               },

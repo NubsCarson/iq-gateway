@@ -4,7 +4,8 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
-import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
+import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readOuterNotifyTx, recordSignerSig, getTableMetaCached } from "../chain/solana";
+import { verifyNotifyCommitment } from "../notify-verify";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
@@ -886,10 +887,7 @@ tableRouter.post("/:tablePda/notify", async (c) => {
   const body = await c.req.json().catch(() => null);
   const txSig = body?.txSignature;
   const signer = body?.signer;
-
-  // Drop the writer's cached assets list so their next /user/.../assets
-  // call returns the new note instead of stale cache.
-  if (typeof signer === "string") invalidateUserAssets(signer);
+  const bodyRow = body && Object.prototype.hasOwnProperty.call(body, "row") ? body.row : undefined;
 
   if (!txSig || typeof txSig !== "string") {
     return c.json({ error: "txSignature required" }, 400);
@@ -899,10 +897,42 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     return c.json({ error: "invalid table PDA" }, 400);
   }
 
-  // /notify is unauthenticated, so the request only names a tx: the row is
-  // always decoded from chain and any `row` in the body is ignored. A tx the
-  // RPC cannot serve yet falls through to the invalidate path below.
-  const row = await readSingleRow(txSig).catch(() => null);
+  if (bodyRow !== undefined && (!bodyRow || typeof bodyRow !== "object" || Array.isArray(bodyRow))) {
+    return c.json({ error: "invalid row payload" }, 400);
+  }
+
+  // Verified fast path (IQCoreTeam/iq-gateway#39):
+  // Fetch the single finalized outer tx (1 RPC, 0 chunk walks) and verify:
+  //   (a) meta.err === null
+  //   (b) :tablePda is present in the outer tx account keys
+  //   (c) if body.row is supplied AND outer metadata carries a canonical
+  //       merkleRoot matching computeCanonicalRoot(body.row), accept immediately
+  //       without chunk walks. Otherwise keep b39abf7's fail-closed chain-only decode.
+  let row: Record<string, unknown> | null = null;
+  let verifiedFastPath = false;
+
+  const outer = await readOuterNotifyTx(txSig).catch(() => null);
+  if (outer) {
+    const verdict = verifyNotifyCommitment({ tablePda, bodyRow, outer });
+    if (!verdict.ok) {
+      return c.json({ error: verdict.error }, verdict.status);
+    }
+    if (verdict.fastPath) {
+      row = verdict.row;
+      verifiedFastPath = true;
+      if (outer.signer) recordSignerSig(outer.signer, txSig);
+    }
+  }
+
+  // Drop the writer's cached assets list only after tx/table checks pass.
+  if (typeof signer === "string") invalidateUserAssets(signer);
+
+  if (!row) {
+    row = await readSingleRow(
+      txSig,
+      outer ? { signer: outer.signer, blockTime: outer.blockTime, onChainPath: outer.onChainPath, tx: outer.tx } : undefined,
+    ).catch(() => null);
+  }
 
   if (!row) {
     // Even if we can't get the row, invalidate cache so next fetch is fresh.
@@ -1007,8 +1037,8 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     }
   })();
 
-  console.log(`[notify] ${tablePda.slice(0, 12)}… tx:${txSig.slice(0, 12)}… injected`);
-  return c.json({ ok: true, cached: true });
+  console.log(`[notify] ${tablePda.slice(0, 12)}… tx:${txSig.slice(0, 12)}… injected${verifiedFastPath ? " (merkle-verified)" : ""}`);
+  return c.json({ ok: true, cached: true, ...(verifiedFastPath ? { verifiedFastPath: true } : {}) });
 });
 
 // ─── /table/:tablePda/meta ───────────────────────────────────────────────────

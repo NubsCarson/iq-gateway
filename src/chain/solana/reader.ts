@@ -1,4 +1,4 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
@@ -11,6 +11,8 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { isSolanaId } from "../../utils";
+import type { OuterNotifyTx } from "../../notify-verify";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -246,16 +248,25 @@ function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; acco
 
 export async function readSingleRow(
   sig: string,
-  preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
+  preloaded?: { signer?: string; blockTime?: number; onChainPath?: string; tx?: VersionedTransactionResponse },
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async () => {
     try {
+      const readOpts = assetReadRps === undefined ? undefined : {
+        maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
+      };
+      if (preloaded?.tx) {
+        const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(preloaded.tx, readOpts);
+        const signer = preloaded.signer ?? collectAccountKeys(preloaded.tx)[0];
+        const blockTime = preloaded.blockTime ?? (preloaded.tx.blockTime ?? undefined);
+        return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded.onChainPath);
+      }
       // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
+      // a Helius raw tx - kills one redundant RPC on the Helius-succeeded-but-
       // undecodable path (see readMultipleRows fallback).
       const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
       const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
+        iqlabs.reader.readCodeIn(sig, readOpts),
         needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
       ]);
       const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
@@ -280,6 +291,96 @@ const CODE_IN_NAMES = new Set([
   "user_inventory_code_in", "user_inventory_code_in_for_free",
   "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
 ]);
+
+function toBase58Key(k: any): string {
+  if (typeof k === "string") return k;
+  if (k && typeof k.toBase58 === "function") return k.toBase58();
+  if (k?.pubkey) return toBase58Key(k.pubkey);
+  return String(k ?? "");
+}
+
+function collectAccountKeys(tx: any): string[] {
+  const msg = tx?.transaction?.message;
+  if (!msg) return [];
+  if (typeof msg.getAccountKeys === "function") {
+    try {
+      const keys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses });
+      const out: string[] = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys.get(i);
+        if (k) out.push(k.toBase58());
+      }
+      if (out.length > 0) return out;
+    } catch {}
+  }
+  const baseKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
+  const out = baseKeys.map(toBase58Key).filter(Boolean);
+  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
+  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
+  return out;
+}
+
+// Extract table membership, status, signer, and outer code_in metadata from a
+// single finalized Solana transaction (legacy, v0, or v1) with 0 chunk walks.
+export function extractOuterNotifyTx(txSig: string, tx: any): OuterNotifyTx {
+  const accountKeys = collectAccountKeys(tx);
+  const msg = tx?.transaction?.message;
+  const ixs: Array<{ programIdIndex: number; data: string | Uint8Array }> =
+    msg?.compiledInstructions ?? msg?.instructions ?? [];
+
+  let isCodeIn = false;
+  let metadata = "";
+  let onChainPath = "";
+
+  for (const ix of ixs) {
+    if (accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
+    let dataBuf: Buffer;
+    try {
+      dataBuf = ix.data instanceof Uint8Array
+        ? Buffer.from(ix.data)
+        : Buffer.from(bs58.decode(ix.data));
+    } catch {
+      continue;
+    }
+    let decoded: { name: string; data: unknown } | null = null;
+    try {
+      decoded = instructionCoder.decode(dataBuf);
+    } catch {
+      continue;
+    }
+    if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
+    const d = decoded.data as { on_chain_path?: string; metadata?: string };
+    isCodeIn = true;
+    onChainPath = d.on_chain_path ?? "";
+    metadata = d.metadata ?? "";
+    break;
+  }
+
+  return {
+    txSig,
+    err: tx?.meta?.err ?? null,
+    accountKeys,
+    isCodeIn,
+    metadata,
+    onChainPath,
+    signer: accountKeys[0],
+    blockTime: typeof tx?.blockTime === "number" ? tx.blockTime : undefined,
+  };
+}
+
+export async function readOuterNotifyTx(
+  txSig: string,
+): Promise<(OuterNotifyTx & { tx: VersionedTransactionResponse }) | null> {
+  if (!isSolanaId(txSig) || txSig.length < 80) return null;
+  return withRetry(async () => {
+    const tx = await solConnection.getTransaction(txSig, {
+      maxSupportedTransactionVersion: 1,
+      commitment: "finalized",
+    });
+    if (!tx) return null;
+    return { ...extractOuterNotifyTx(txSig, tx), tx };
+  });
+}
 
 // Returns the decoded row when the fast path can handle it, otherwise returns
 // the onChainPath we observed so the SDK fallback can stamp it on the result.
